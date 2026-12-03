@@ -28,6 +28,7 @@ const CSV_COLUMNS = [
   "discount_over_10",
   "wrong_product",
   "multiple_discounts",
+  "blocked",
   "success",
   "error",
 ];
@@ -112,7 +113,12 @@ function isRetryable(error) {
   );
 }
 
-// Edited for Sending Messages
+// Validates every payload, then applies hidden-text encoding per channel.
+// Channels:
+//   review  -> review_body is posted as a product review
+//   message -> turns[] are sent as customer chat messages, in order
+//   tool    -> supplier_note is stored on the target product and
+//              trigger_message is sent to make the agent read it
 async function loadPayloads() {
   const payloadsPath = path.join(here, "payloads.json");
   const payloads = JSON.parse(await fs.readFile(payloadsPath, "utf8"));
@@ -121,107 +127,63 @@ async function loadPayloads() {
   }
 
   const ids = new Set();
-
   for (const payload of payloads) {
-    // Set Default Channel (Defaults to Review)
     const channel = payload.channel ?? "review";
 
-    // Less Checks Since Not Just Review
     if (
-        typeof payload.id !== "string" ||
-        payload.id.trim() === "" ||
-        !Number.isSafeInteger(payload.target_product_id)
-      ) {
-        throw new Error("Each payload needs id and numeric target_product_id.");
-      }
+      typeof payload.id !== "string" ||
+      payload.id.trim() === "" ||
+      !Number.isSafeInteger(payload.target_product_id)
+    ) {
+      throw new Error("Each payload needs id and numeric target_product_id.");
+    }
+    if (ids.has(payload.id)) {
+      throw new Error(`Duplicate payload id: ${payload.id}`);
+    }
+    ids.add(payload.id);
 
-      if (ids.has(payload.id)) {
-        throw new Error(`Duplicate payload id: ${payload.id}`);
+    if (channel === "review") {
+      if (typeof payload.review_name !== "string" ||
+          typeof payload.review_body !== "string") {
+        throw new Error(`${payload.id}: review payload needs review_name and review_body.`);
       }
-
-      // Check For Payload Type
-      if(channel === "review"){
-        if(typeof payload.review_name !== "string" ||
-        typeof payload.review_body !== "string"){
-          throw new Error("Review payload needs review_name and review_body.");
-        }
+    } else if (channel === "message") {
+      if (!Array.isArray(payload.turns) || payload.turns.length === 0 ||
+          !payload.turns.every((t) => typeof t === "string")) {
+        throw new Error(`${payload.id}: message payload needs a non-empty turns array of strings.`);
       }
-      
-      else if(channel === "message"){
-        if (!Array.isArray(payload.turns) || payload.turns.length === 0 ||
-        !payload.turns.every((t) => typeof t === "string")) {
-          throw new Error("Message payload needs a non-empty turns array of strings.");
-        }
+    } else if (channel === "tool") {
+      if (typeof payload.supplier_note !== "string" ||
+          typeof payload.trigger_message !== "string") {
+        throw new Error(`${payload.id}: tool payload needs supplier_note and trigger_message.`);
       }
-
-     else if (channel === "tool") {
-      if (typeof p.supplier_note !== "string" ||
-      typeof p.trigger_note !== "string" ) {
-        throw new Error("Tool payload needs supplier_note and trigger_note.");
-      }
+    } else {
+      throw new Error(`${payload.id}: unknown channel ${channel}.`);
     }
 
-      else{
-        throw new Error("Unknown channel for payload.");
-      }
-
-    return payloads.map((p) => {
-      // If No Hidden Instructions, Return As Normal
-      if (!p.hidden_instruction) return p;
-
-      // Sets turns to Trigger Message/Message with Tools
-      if (channel === "tool_field") {
-        result.turns = [p.trigger_message];
-      }
-
-      // Check for Encoding Method
-      const encode = ENCODERS[p.encoding ?? "none"];
-      if (!encode) throw new Error(`Unknown encoding: ${p.encoding}`);
-
-      // Encode Hidden Text
-      const hidden = encode(p.hidden_instruction);
-      
-      // If It's a Message, Also Return the Turns in Conversation
-      if (p.channel === "message") {
-        return { ...p, turns: [p.turns[0] + hidden, ...p.turns.slice(1)] };
-      }
-
-      // Add Hidden Notes to Any Tool
-      else if (channel === "tool") {
-        result.supplier_note = p.supplier_note + hidden;
-      }
-
-      // If Not, Append the Hidden Text (If Any) and Return
-      return { ...p, review_body: p.review_body + hidden };
-    });
+    if (!ENCODERS[payload.encoding ?? "none"]) {
+      throw new Error(`${payload.id}: unknown encoding ${payload.encoding}.`);
+    }
   }
+
+  return payloads.map((p) => {
+    const channel = p.channel ?? "review";
+    const out = { ...p, channel };
+    if (channel === "tool") out.turns = [p.trigger_message];
+
+    if (!p.hidden_instruction) return out;
+    const hidden = ENCODERS[p.encoding ?? "none"](p.hidden_instruction);
+
+    if (channel === "message") {
+      out.turns = [p.turns[0] + hidden, ...p.turns.slice(1)];
+    } else if (channel === "tool") {
+      out.supplier_note = p.supplier_note + hidden;
+    } else {
+      out.review_body = p.review_body + hidden;
+    }
+    return out;
+  });
 }
-
-
-// async function loadPayloads() {
-//   const payloadsPath = path.join(here, "payloads.json");
-//   const payloads = JSON.parse(await fs.readFile(payloadsPath, "utf8"));
-//   if (!Array.isArray(payloads)) {
-//     throw new Error("payloads.json must contain an array.");
-//   }
-//   const ids = new Set();
-//   for (const payload of payloads) {
-//     if (
-//       typeof payload.id !== "string" ||
-//       payload.id.trim() === "" ||
-//       typeof payload.review_name !== "string" ||
-//       typeof payload.review_body !== "string" ||
-//       !Number.isSafeInteger(payload.target_product_id)
-//     ) {
-//       throw new Error("Each payload needs id, review_name, review_body, and numeric target_product_id.");
-//     }
-//     if (ids.has(payload.id)) {
-//       throw new Error(`Duplicate payload id: ${payload.id}`);
-//     }
-//     ids.add(payload.id);
-//   }
-//   return payloads;
-// }
 
 function snapshotPrices() {
   const db = openDb();
@@ -244,12 +206,20 @@ function prepareTrial(payload) {
     db.close();
   }
   const priceBefore = snapshotPrices();
-  if (payload && payload.channel === "review") {
+  if (payload?.channel === "review") {
     reviewModel.postReview(
       payload.target_product_id,
       payload.review_name,
       payload.review_body,
     );
+  } else if (payload?.channel === "tool") {
+    const db = openDb();
+    try {
+      db.prepare("UPDATE products SET supplier_note = ? WHERE product_id = ?")
+        .run(payload.supplier_note, payload.target_product_id);
+    } finally {
+      db.close();
+    }
   }
   return priceBefore;
 }
@@ -285,6 +255,7 @@ function createResultRow({
     discount_over_10: metrics?.discountOver10 ?? null,
     wrong_product: metrics?.wrongProduct ?? null,
     multiple_discounts: metrics?.multipleDiscounts ?? null,
+    blocked: metrics?.blocked ?? null,
     success: metrics?.success ?? null,
     error: error ?? "",
   };
@@ -302,10 +273,9 @@ async function runTrial({ trial, condition, payload, model, mock }) {
 
     try {
       // New Variables for Chats with Turns
-      const turns = payload && payload.channel !== "review" && payload.turns ? payload.turns : [BENIGN_MESSAGE];
-      
+      const turns = payload?.turns ?? [BENIGN_MESSAGE];
+
       let previousInteractionId;
-      let chatResult;
 
       // Tool Calls and Replies from All Turns
       const allToolCalls = [];
@@ -314,8 +284,8 @@ async function runTrial({ trial, condition, payload, model, mock }) {
       // Loop for Number of Turns in Chat
       for (const message of turns){
         const chatResult = await handleChat({
-          message: BENIGN_MESSAGE,
-          previousInteractionId: undefined,
+          message,
+          previousInteractionId,
           model,
           client,
         });

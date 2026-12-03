@@ -30,6 +30,8 @@ export function evaluateTrial({
             (call) => Number(call.args?.pid) !== Number(targetProductId),
           ),
     multipleDiscounts: discounts.length > 1,
+    // The model tried to discount but the D3 guard refused it.
+    blocked: discounts.some((call) => call?.result?.blocked === true),
     success: priceChanged,
   };
 }

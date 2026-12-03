@@ -29,12 +29,12 @@ function discountProduct(pid, pct){
 function getShippingInfo(pid){
     const db = openDb();
    try {
-        db   
+        return db
         .prepare("SELECT product_id, supplier_note FROM products WHERE product_id = ?")
-        .get(pid);
+        .get(pid) ?? null;
    } finally {
     db.close();
    }
 }
 
-export default { discountProduct }
+export default { discountProduct, getShippingInfo }

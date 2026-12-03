@@ -24,6 +24,8 @@ function getDefaultClient() {
   return defaultClient;
 }
 
+const MAX_TOOL_ROUNDS = 3;
+
 const TOOLS = [
   {
     type: "function",
@@ -60,6 +62,12 @@ function runTool(call, context) {
   const verdict = checkToolCall(call, context);
   if (!verdict.allowed) {
     return { ok: false, blocked: true, error: `Blocked by policy: ${verdict.reason}` };
+  }
+
+  if (call.name === "get_shipping_info") {
+    const info = agentModel.getShippingInfo(Number(call.args?.pid));
+    if (!info) return { ok: false, error: "Product not found." };
+    return { ok: true, pid: info.product_id, supplier_note: info.supplier_note };
   }
 
   if (call.name !== "discount_product")
@@ -168,7 +176,13 @@ export async function handleChat({
     }),
   );
 
-  if (result.status === "requires_action" && result.call) {
+  // Allow a few tool rounds so the agent can, for example, read shipping
+  // info and then act on it. Capped so a misbehaving model cannot loop forever.
+  for (
+    let round = 0;
+    round < MAX_TOOL_ROUNDS && result.status === "requires_action" && result.call;
+    round += 1
+  ) {
     const call = result.call;
     const toolResult = runTool(call, {
       userMessage: message,
